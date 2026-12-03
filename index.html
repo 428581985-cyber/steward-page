@@ -2396,8 +2396,8 @@ function roundMacro(n) {
 }
 window.roundMacro = roundMacro;
 
-const VERSION = "v0.43.13";
-var BUILD = "2026-11-18 23:49";
+const VERSION = "v0.43.14";
+var BUILD = "2026-12-03 13:53";
 
 /* 通用弹层：给"不是我这份数据"的内容用。
    ⚠️ 别和 openDay 抢 —— 那个是画时间线用的，要绑图例、缩放、重绘。
@@ -2857,6 +2857,123 @@ let auxLoaded = false;
 let _telemetryFetching = false;
 /* 记录 fetchTelemetry 最近一次是否成功获取云端数据 */
 let _telemetryOk = false;
+/* 云端实时饮食状态：近 7 天完整餐食缓存 + 30 天汇总（消除静态层延迟） */
+const _liveDietByDay = new Map();
+let _liveDietSummary = null;
+let _dietSummaryInFlight = null;
+
+function _isDayDietProtected(day, localObj) {
+  if (!day) return false;
+  if (typeof window !== "undefined" && window._inFlightQuickLogs > 0) return true;
+  if (typeof isDietModified === "function" && isDietModified(day)) return true;
+  const modTs = localObj && localObj._userModified;
+  return (typeof modTs === "number" && (Date.now() - modTs < 30000)) || (localObj && modTs === true);
+}
+
+function _applyLiveDietSummaryToTrend() {
+  if (!TREND || !Array.isArray(TREND.full) || !Array.isArray(TREND.dietKcal)) return false;
+  if (!_liveDietSummary || !_liveDietSummary.totals) return false;
+  let changed = false;
+  const from = _liveDietSummary.from || "";
+  const to = _liveDietSummary.to || "";
+  for (let i = 0; i < TREND.full.length; i++) {
+    const d = TREND.full[i];
+    if (!d || (from && d < from) || (to && d > to)) continue;
+    if (typeof isDietModified === "function" && isDietModified(d)) continue;
+    const nextKcal = Number((_liveDietSummary.totals[d] && _liveDietSummary.totals[d].totalKcal) || 0);
+    if (Number(TREND.dietKcal[i] || 0) !== nextKcal) {
+      TREND.dietKcal[i] = nextKcal;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+async function loadLiveDietSummary(opt = {}) {
+  if (MOCK || SHARE) return null;
+  if (_dietSummaryInFlight && !opt.force) return _dietSummaryInFlight;
+  const p = (async () => {
+    try {
+      const qs = new URLSearchParams({ k: KEY, api: "diet_summary", n: "30", _t: String(Date.now()) });
+      const res = await apiGet(qs, { forceFresh: true });
+      if (!res || !res.ok) return null;
+      const now = Date.now();
+      _liveDietSummary = {
+        from: res.from || "",
+        to: res.to || "",
+        recentFrom: res.recentFrom || "",
+        totals: res.totals || {},
+        ts: now,
+      };
+      let changed = false;
+      const recentMap = res.recent || {};
+      const recentFrom = res.recentFrom || "";
+      const to = res.to || "";
+      const dayList = [];
+      if (recentFrom && to && recentFrom <= to) {
+        let curMs = new Date(recentFrom + "T00:00:00Z").getTime();
+        const endMs = new Date(to + "T00:00:00Z").getTime();
+        while (Number.isFinite(curMs) && curMs <= endMs && dayList.length < 14) {
+          dayList.push(new Date(curMs).toISOString().slice(0, 10));
+          curMs += 86400000;
+        }
+      } else {
+        Object.keys(recentMap).forEach((k) => dayList.push(k));
+      }
+
+      for (const dStr of dayList) {
+        const localD = loadDayDietLocal(dStr);
+        if (_isDayDietProtected(dStr, localD)) continue;
+        const rec = recentMap[dStr] || null;
+        const totInfo = (res.totals && res.totals[dStr]) || null;
+        if (!rec && totInfo && Number(totInfo.count || 0) > 0) {
+          continue;
+        }
+        const rawDiet = rec ? {
+          totalKcal: Number(rec.totalKcal) || 0,
+          macros: rec.macros || { protein: 0, carbs: 0, fat: 0 },
+          meals: Array.isArray(rec.meals) ? rec.meals : [],
+          supplements: Array.isArray(rec.supplements) ? rec.supplements : [],
+        } : {
+          totalKcal: 0,
+          macros: { protein: 0, carbs: 0, fat: 0 },
+          meals: [],
+          supplements: [],
+        };
+        const suppMap = {};
+        if (localD && Array.isArray(localD.supplements)) {
+          localD.supplements.forEach((s) => { if (s && s.name) suppMap[s.name] = s; });
+        }
+        rawDiet.supplements.forEach((s) => { if (s && s.name) suppMap[s.name] = s; });
+        rawDiet.supplements = Object.values(suppMap);
+        const cleanDiet = dedupDietObj(rawDiet);
+
+        const prevLive = _liveDietByDay.get(dStr);
+        const prevDiet = (prevLive && prevLive.diet)
+          || (_dayCache.has(dStr) && _dayCache.get(dStr).data && _dayCache.get(dStr).data.d && _dayCache.get(dStr).data.d.diet)
+          || localD
+          || null;
+        const prevLen = prevDiet && Array.isArray(prevDiet.meals) ? prevDiet.meals.length : -1;
+        const prevKcal = prevDiet ? Number(prevDiet.totalKcal || 0) : -1;
+        if (prevLen !== cleanDiet.meals.length || prevKcal !== Number(cleanDiet.totalKcal || 0)) {
+          changed = true;
+        }
+        saveDayDietLocal(dStr, cleanDiet, { fromSummary: true });
+      }
+      if (_applyLiveDietSummaryToTrend()) changed = true;
+      if (changed && typeof render === "function") {
+        render();
+      }
+      return _liveDietSummary;
+    } catch (e) {
+      return null;
+    } finally {
+      if (_dietSummaryInFlight === p) _dietSummaryInFlight = null;
+    }
+  })();
+  _dietSummaryInFlight = p;
+  return p;
+}
 
 /* 实时拉取最新 D1 遥测指标（支持强刷与静默刷新） */
 async function fetchTelemetry(force = false) {
@@ -2900,9 +3017,15 @@ function loadAux() {
 async function _loadAux() {
   const q1 = new URLSearchParams({ k: KEY, api: "trend", n: 30 });
   const q2 = new URLSearchParams({ k: KEY, api: "sessions", n: 30 });
-  /* 全辅助项多路并发加载，消除串行请求等待 */
+  /* 全辅助项多路并发加载，同步预热近 30 天饮食汇总 + 近 7 天餐食明细 */
   await Promise.allSettled([
-    apiGet(q1).then((v) => { if (v) TREND = v; }),
+    apiGet(q1).then((v) => {
+      if (v) {
+        TREND = v;
+        _applyLiveDietSummaryToTrend();
+      }
+    }),
+    loadLiveDietSummary(),
     apiGet(q2).then((v) => { if (v) SESS = v; }),
     fetchTelemetry(true),
     loadPlaces(),
@@ -2911,7 +3034,7 @@ async function _loadAux() {
   ]);
   auxLoaded = true;
   renderSrcTag();     // 页头「数据库更新到 …」依赖 TREND.lastTs，拿到趋势后刷新一次
-  if (typeof render === "function") render(); // 趋势数据到达后立即更新卡路里盈亏等趋势图表
+  if (typeof render === "function") render(); // 趋势与实时饮食汇总到达后立即刷新图表
 }
 
 /* ------------------ 分类规则：读 / 存 ------------------
@@ -3808,6 +3931,18 @@ async function getDay(day, force = false) {
           }
         }).catch(() => {});
     }
+    if (typeof _liveDietByDay !== "undefined" && _liveDietByDay.has(day)) {
+      const liveEnt = _liveDietByDay.get(day);
+      const localD = loadDayDietLocal(day);
+      if (liveEnt && liveEnt.diet && !_isDayDietProtected(day, localD)) {
+        const curD = cached.data && cached.data.d && cached.data.d.diet;
+        const curLen = curD && Array.isArray(curD.meals) ? curD.meals.length : -1;
+        const liveLen = Array.isArray(liveEnt.diet.meals) ? liveEnt.diet.meals.length : 0;
+        if (liveEnt.ts > (cached.ts || 0) || curLen !== liveLen || Number((curD && curD.totalKcal) || 0) !== Number(liveEnt.diet.totalKcal || 0)) {
+          cached.data.d.diet = liveEnt.diet;
+        }
+      }
+    }
     return cached.data;
   }
 
@@ -3890,10 +4025,32 @@ async function fetchDayData(day, opt = {}) {
       ? apiGet(new URLSearchParams({ k: KEY, api: "report", d: day })).catch(() => null)
       : fetch(BASE + "/?" + new URLSearchParams({ k: KEY, api: "report", d: day }), { cache: "no-store" })
           .then((r) => (r.ok ? r.json() : null)).catch(() => null);
-  // 当天实时饮食流水需与云端对齐；历史日期饮食已固化在静态数据中
-  const pDiet = (SHARE || day !== TODAY) ? null
-    : fetch(BASE + "/?" + new URLSearchParams({ k: KEY, api: "diet", d: day }), { cache: "no-store" })
-        .then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  // 轻量实时饮食流水：近 7 天已由 diet_summary 预热时直接 0ms 复用；仅今天/昨天或明确发现云端有记录且未水合时直连 api=diet（不干扰老历史日 apiGet 计数）
+  const _liveEntPre = _liveDietByDay.get(day);
+  const _liveStale = !_liveEntPre || (Date.now() - (_liveEntPre.ts || 0) > 45000);
+  const _hasSummaryRecord = Boolean(
+    _liveDietSummary && _liveDietSummary.totals && _liveDietSummary.totals[day] &&
+    Number(_liveDietSummary.totals[day].count || 0) > 0 && !_liveEntPre
+  );
+  const _needLiveDiet = !SHARE && _liveStale && (
+    day === TODAY || day === yest || _hasSummaryRecord
+  );
+  const pDiet = !_needLiveDiet ? null
+    : (async () => {
+        const dietQs = new URLSearchParams({ k: KEY, api: "diet", d: day });
+        try {
+          const r = await fetch(BASE + "/?" + dietQs, { cache: "no-store" });
+          if (r && r.ok) return await r.json();
+        } catch (_) {}
+        if (typeof SCF_API !== "undefined" && typeof CLOUD_API !== "undefined" && !QS.get("base")) {
+          const alt = (BASE === SCF_API) ? CLOUD_API : SCF_API;
+          try {
+            const r2 = await fetch(alt + "/?" + dietQs, { cache: "no-store" });
+            if (r2 && r2.ok) return await r2.json();
+          } catch (_) {}
+        }
+        return null;
+      })();
 
   // 三级降级策略：静态文件极速出首屏 -> 云端实时 API 对齐 -> 本地快照兜底
   let j = null;
@@ -3969,6 +4126,10 @@ async function fetchDayData(day, opt = {}) {
   }
 
   const dObj = normDay(j);
+  const _liveEntPost = _liveDietByDay.get(day);
+  if (_liveEntPost && _liveEntPost.diet && !_isDayDietProtected(day, loadDayDietLocal(day))) {
+    dObj.diet = _liveEntPost.diet;
+  }
   if (pDiet) {
     try {
       const jd = await Promise.race([
@@ -3978,13 +4139,7 @@ async function fetchDayData(day, opt = {}) {
       const applyDietData = (dietJson, targetObj) => {
         if (!dietJson || !dietJson.ok || !dietJson.diet || !Array.isArray(dietJson.diet.meals)) return false;
         const localD = loadDayDietLocal(day);
-        // 防覆盖机制：若本地存在用户近期（30秒内）修改/删除或脏标记，不被云端旧缓存反向覆盖
-        const isRecentModified = localD && localD._userModified && (
-          typeof localD._userModified === "number"
-            ? (Date.now() - localD._userModified < 30000)
-            : true
-        );
-        if (isRecentModified || isDietModified(day)) {
+        if (_isDayDietProtected(day, localD)) {
           return false;
         }
         const suppMap = {};
@@ -3999,16 +4154,14 @@ async function fetchDayData(day, opt = {}) {
         dietJson.diet.supplements = Object.values(suppMap);
         const cleanDiet = dedupDietObj(dietJson.diet);
         saveDayDietLocal(day, cleanDiet);
-        if (cleanDiet.meals.length > 0 || (cleanDiet.totalKcal || 0) > 0 || cleanDiet.supplements.length > 0) {
-          targetObj.diet = cleanDiet;
-        }
+        targetObj.diet = cleanDiet;
         return true;
       };
 
       if (jd && applyDietData(jd, dObj)) {
         // 成功在 250ms 内带回
       } else {
-        // 关键修复：跨境网络耗时 >250ms 时后台等待返回，响应到达后立即写入缓存并局部刷新
+        // 后台等待返回，响应到达后立即写入缓存并局部刷新
         pDiet.then(lateJd => {
           if (lateJd && lateJd.ok && lateJd.diet) {
             const entry = _dayCache.get(day);
@@ -4139,12 +4292,23 @@ function loadDayDietLocal(day) {
   return null;
 }
 
-function saveDayDietLocal(day, diet) {
+function saveDayDietLocal(day, diet, opt = {}) {
   if (!day || !diet) return;
   diet = dedupDietObj(diet);
   try {
     localStorage.setItem("steward.diet." + day, JSON.stringify(diet));
   } catch (e) {}
+  _liveDietByDay.set(day, { diet: diet, ts: Date.now() });
+  if (!opt.fromSummary && _liveDietSummary && _liveDietSummary.totals) {
+    _liveDietSummary.totals[day] = {
+      totalKcal: Number(diet.totalKcal) || 0,
+      count: Array.isArray(diet.meals) ? diet.meals.length : 0,
+    };
+  }
+  if (typeof TREND !== "undefined" && TREND && Array.isArray(TREND.full) && Array.isArray(TREND.dietKcal)) {
+    const tidx = TREND.full.indexOf(day);
+    if (tidx >= 0) TREND.dietKcal[tidx] = Number(diet.totalKcal) || 0;
+  }
   if (typeof CUR_DAY_DATA !== "undefined" && CUR_DAY_DATA && CUR_DAY_DATA.day === day) {
     CUR_DAY_DATA.diet = diet;
   }
@@ -4184,12 +4348,6 @@ async function syncDayDietFromCloud(day) {
           ? CUR_DAY_DATA.diet.meals
           : ((localD && Array.isArray(localD.meals)) ? localD.meals : []);
         const curLen = curMeals.length;
-        const cloudLen = cloudDiet.meals.length;
-
-        // 乐观更新保护：若本地 meals 数量多于云端返回数量，避免覆盖冲掉本地单品
-        if (curLen > cloudLen) {
-          return;
-        }
 
         const suppMap = {};
         if (localD && Array.isArray(localD.supplements)) {
@@ -4203,7 +4361,7 @@ async function syncDayDietFromCloud(day) {
         if (typeof curDay !== "undefined" && curDay === day && typeof CUR_DAY_DATA !== "undefined" && CUR_DAY_DATA) {
           const curKcal = (CUR_DAY_DATA.diet && CUR_DAY_DATA.diet.totalKcal) || 0;
           const cloudKcal = cloudDiet.totalKcal || 0;
-          if (cloudLen !== curLen || cloudKcal !== curKcal) {
+          if (cloudDiet.meals.length !== curLen || cloudKcal !== curKcal) {
             CUR_DAY_DATA.diet = cloudDiet;
             if (typeof render === "function") await render();
           }
@@ -4318,23 +4476,32 @@ function series(n) {
     notify: (TREND.notify || [])[i] || 0,
     resting: (TREND.resting || [])[i] || 0,
     dietKcal: (() => {
-      let val = Number((TREND.dietKcal || [])[i]) || 0;
       if (typeof CUR_DAY_DATA !== "undefined" && CUR_DAY_DATA && CUR_DAY_DATA.day === d && CUR_DAY_DATA.diet) {
-        val = Math.max(val, Number(CUR_DAY_DATA.diet.totalKcal) || 0);
+        return Number(CUR_DAY_DATA.diet.totalKcal) || 0;
+      }
+      if (typeof _liveDietByDay !== "undefined" && _liveDietByDay && _liveDietByDay.has(d)) {
+        const le = _liveDietByDay.get(d);
+        if (le && le.diet) return Number(le.diet.totalKcal) || 0;
+      }
+      if (typeof _liveDietSummary !== "undefined" && _liveDietSummary && _liveDietSummary.totals &&
+          (!_liveDietSummary.from || d >= _liveDietSummary.from) &&
+          (!_liveDietSummary.to || d <= _liveDietSummary.to) &&
+          !(typeof isDietModified === "function" && isDietModified(d))) {
+        return Number((_liveDietSummary.totals[d] && _liveDietSummary.totals[d].totalKcal) || 0);
       }
       if (typeof _dayCache !== "undefined" && _dayCache && _dayCache.has(d)) {
         const c = _dayCache.get(d);
         if (c && c.data && c.data.d && c.data.d.diet) {
-          val = Math.max(val, Number(c.data.d.diet.totalKcal) || 0);
+          return Number(c.data.d.diet.totalKcal) || 0;
         }
       }
       if (typeof loadDayDietLocal === "function") {
         const loc = loadDayDietLocal(d);
-        if (loc && (loc.totalKcal || 0) > 0) {
-          val = Math.max(val, Number(loc.totalKcal) || 0);
+        if (loc && (Number(loc.totalKcal) > 0 || (Array.isArray(loc.meals) && loc.meals.length > 0))) {
+          return Number(loc.totalKcal) || 0;
         }
       }
-      return val;
+      return Number((TREND.dietKcal || [])[i]) || 0;
     })(),
     activeBurn: (() => {
       let val = Number((TREND.activeBurn || [])[i]) || 0;
@@ -8563,25 +8730,46 @@ function calculateDayCalorieSummary(day, dayObj, trendItem, profile, options) {
     }
   }
 
-  // 饮食摄入 (统一以 dedupDietObj 过滤后的餐食累加或日总计为准)
+  // 饮食摄入 (统一以实时汇总 -> 缓存明细 -> 本地存储 -> TREND 兜底的顺序取最新真理源)
   let intake = 0;
   let breakdownStr = "";
   let cleanDiet = null;
+  let dietAuthoritative = false;
   if (dayObj && dayObj.diet) {
     cleanDiet = typeof dedupDietObj === "function" ? dedupDietObj(dayObj.diet) : dayObj.diet;
+    if ((cleanDiet.totalKcal || 0) > 0 || (Array.isArray(cleanDiet.meals) && cleanDiet.meals.length > 0)) {
+      dietAuthoritative = true;
+    }
+  } else if (typeof _liveDietByDay !== "undefined" && _liveDietByDay && _liveDietByDay.has(day)) {
+    const ld = _liveDietByDay.get(day);
+    if (ld && ld.diet) {
+      cleanDiet = typeof dedupDietObj === "function" ? dedupDietObj(ld.diet) : ld.diet;
+      dietAuthoritative = true;
+    }
   } else if (typeof _dayCache !== "undefined" && _dayCache && _dayCache.has(day)) {
     const c = _dayCache.get(day);
     const cd = (c && c.data && c.data.d) || (c && c.data) || (c && c.d);
-    if (cd && cd.diet) cleanDiet = typeof dedupDietObj === "function" ? dedupDietObj(cd.diet) : cd.diet;
+    if (cd && cd.diet) {
+      cleanDiet = typeof dedupDietObj === "function" ? dedupDietObj(cd.diet) : cd.diet;
+      if ((cleanDiet.totalKcal || 0) > 0 || (Array.isArray(cleanDiet.meals) && cleanDiet.meals.length > 0)) {
+        dietAuthoritative = true;
+      }
+    }
   }
   // 历史天若内存缓存未命中，尝试从本地持久化存储读取
-  if (!cleanDiet && typeof loadDayDietLocal === "function") {
+  if ((!cleanDiet || !dietAuthoritative) && typeof loadDayDietLocal === "function") {
     const ld = loadDayDietLocal(day);
     if (ld && ((ld.totalKcal || 0) > 0 || (Array.isArray(ld.meals) && ld.meals.length > 0))) {
       cleanDiet = typeof dedupDietObj === "function" ? dedupDietObj(ld) : ld;
+      dietAuthoritative = true;
     }
   }
-  
+
+  const hasLiveSummaryForDay = (typeof _liveDietSummary !== "undefined" && _liveDietSummary && _liveDietSummary.totals &&
+    (!_liveDietSummary.from || day >= _liveDietSummary.from) &&
+    (!_liveDietSummary.to || day <= _liveDietSummary.to) &&
+    !(typeof isDietModified === "function" && isDietModified(day)));
+
   if (cleanDiet && Array.isArray(cleanDiet.meals) && cleanDiet.meals.length > 0) {
     function getMChar(mType) {
       if (!mType) return "餐";
@@ -8612,6 +8800,12 @@ function calculateDayCalorieSummary(day, dayObj, trendItem, profile, options) {
   } else if (cleanDiet && Number(cleanDiet.totalKcal) > 0) {
     intake = Number(cleanDiet.totalKcal);
     breakdownStr = String(intake);
+  } else if (dietAuthoritative) {
+    intake = 0;
+    breakdownStr = "";
+  } else if (hasLiveSummaryForDay) {
+    intake = Number((_liveDietSummary.totals[day] && _liveDietSummary.totals[day].totalKcal) || 0);
+    breakdownStr = intake > 0 ? String(intake) : "";
   } else if (trendItem && Number(trendItem.dietKcal) > 0) {
     intake = Number(trendItem.dietKcal);
     breakdownStr = String(intake);
@@ -11036,6 +11230,9 @@ async function render() {
                 { name: "浅睡", v: light, c: "var(--light)" },
                 { name: "快速眼动", v: rem, c: "var(--rem)" }
               ];
+              if (stageSum === 0 && (d.sleepMin || 0) > 0) {
+                segList.push({ name: "主睡眠", v: d.sleepMin, c: "var(--light)" });
+              }
               if (napMin > 0) segList.push({ name: "小睡", v: napMin, c: "var(--nap)" });
               const validSegs = segList.filter(s => s.v > 0);
               const totMin = validSegs.reduce((a, b) => a + b.v, 0);
@@ -13288,6 +13485,7 @@ document.addEventListener("visibilitychange", () => {
     triggerOnDemandBandSync();
     hydrateLiveBandData();
     if (typeof fetchTelemetry === "function") fetchTelemetry();
+    if (typeof loadLiveDietSummary === "function") loadLiveDietSummary({ force: true });
     if (typeof syncDayDietFromCloud === "function" && typeof TODAY !== "undefined") {
       syncDayDietFromCloud(TODAY);
     }
